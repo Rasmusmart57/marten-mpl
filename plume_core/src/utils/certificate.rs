@@ -307,10 +307,10 @@ impl CertificateIdentity {
 
         let cert_csr = rcgen::Certificate::from_params(params)?.serialize_request_pem()?;
 
-        let cert_serial_numbers = certs
-            .iter()
-            .map(|c| c.serial_number.clone())
-            .collect::<Vec<_>>();
+        // Marten: only this tool's own certificates (its machine name) may be revoked to make room. Upstream tried every development
+        // certificate on the team in turn, so Xcode's, AltStore's or another computer's own went, and every app signed with it
+        // stopped opening. With none of its own to revoke, a full team is said as such (`Error::CertificateLimit`).
+        let cert_serial_numbers = revocable(&certs, machine_name);
         let mut warned_about_reset = false;
 
         // When we submit a CSR theres a high chance of it failing, at least
@@ -353,9 +353,7 @@ impl CertificateIdentity {
                         if revoked_any {
                             continue;
                         } else {
-                            return Err(Error::Certificate(
-                                "Too many certificates and failed to revoke any".into(),
-                            ));
+                            return Err(Error::CertificateLimit);
                         }
                     }
 
@@ -383,6 +381,16 @@ impl CertificateIdentity {
 
         Ok((certs.ok_or(Error::CertificatePemMissing)?, priv_key))
     }
+}
+
+/// Marten: the serial numbers of the certificates this tool made (`machine_name`, the name it asks Apple for with each one), the
+/// only ones `request_new_certificate` may revoke.
+fn revocable(certs: &[Cert], machine_name: &str) -> Vec<String> {
+    certs
+        .iter()
+        .filter(|c| c.machine_name.as_deref() == Some(machine_name))
+        .map(|c| c.serial_number.clone())
+        .collect()
 }
 
 impl CertificateIdentity {
@@ -415,4 +423,32 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plist::{Date, Dictionary, Value};
+
+    fn cert(serial: &str, machine_name: Option<&str>) -> Cert {
+        let mut d = Dictionary::new();
+        d.insert("name".into(), Value::String("iOS Development".into()));
+        d.insert("certificateId".into(), Value::String(format!("ID{serial}")));
+        d.insert("serialNumber".into(), Value::String(serial.into()));
+        d.insert("status".into(), Value::String("Issued".into()));
+        d.insert("statusCode".into(), Value::Integer(0.into()));
+        d.insert("expirationDate".into(), Value::Date(Date::from(std::time::SystemTime::now())));
+        if let Some(name) = machine_name {
+            d.insert("machineName".into(), Value::String(name.into()));
+        }
+        plist::from_value(&Value::Dictionary(d)).unwrap()
+    }
+
+    #[test]
+    fn only_this_tools_own_certificates_are_revoked() {
+        let team = [cert("XCODE", Some("Rasmus's MacBook Pro")), cert("ALTSTORE", Some("AltStore")), cert("NONAME", None),
+                    cert("OURS1", Some("Marten")), cert("OURS2", Some("Marten"))];
+        assert_eq!(revocable(&team, "Marten"), ["OURS1", "OURS2"]);
+        assert!(revocable(&team[..3], "Marten").is_empty(), "none of its own: nothing is revoked");
+    }
 }

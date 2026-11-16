@@ -19,6 +19,9 @@ pub enum Error {
     CertificatePemMissing,
     #[error("Certificate error: {0}")]
     Certificate(String),
+    /// Marten: the team has no room for another development certificate and none of the ones it has is this tool's to revoke.
+    #[error("Too many development certificates, none of them this tool's own")]
+    CertificateLimit,
     /// Marten, as Impactor 2.7.2: Apple answered a sign-in request with a status that is not 2xx (`auth::account::parse_response`).
     #[error("HTTP request error {status} attempting to connect to {url}")]
     GeneralHttpError { url: String, status: u16 },
