@@ -36,11 +36,11 @@ pub async fn parse_response(
     }
 }
 
-/// Marten: the akd user agent every GrandSlam (gsa.apple.com) sign-in and token request gives, of the same current Mac the
-/// anisette client now names (omnisette::adi_proxy::AKD_USER_AGENT). It was macOS 10.14's akd (Impactor 2.7.2's) until 2026-11-30,
-/// when Apple refused the old Mac before the password with -22410; a current Mac is accepted (iloader 2.4.3). Bump it with the
-/// anisette identity.
-pub const GSA_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.300.31 Darwin/27.3.0";
+/// Marten: the akd user agent the GrandSlam (gsa.apple.com) sign-in and token requests give, Impactor 2.7.2's (upstream's own,
+/// macOS 10.14's akd). Kept apart from the anisette client identity on purpose: a current Mac in `CLIENT_INFO_HEADER` is what
+/// cleared -22410, but bumping this user agent to match it (CFNetwork/3896 Darwin/27) drew a 403 from GsService2 (measured
+/// 2026-11-30), while GsService2 accepts this one beside a current-Mac client info. Leave it until a sign-in says otherwise.
+pub const GSA_USER_AGENT: &str = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0";
 
 pub fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
     let res = match res.get("Status") {
