@@ -77,8 +77,9 @@ pub enum AnisetteError {
 
 pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
 
-// Marten: jkcoxson's Mac server, as Impactor 2.7.2 (2026-10-24) and iloader 2.4.0 have it. Its /v3/client_info names a Mac
-// (MacBookPro13,3, OS X 10.12.6, akd) and that is what is sent, unchanged. Since 12 October 2026 Apple refused a sign-in whose
+// Marten: jkcoxson's Mac server, as Impactor 2.7.2 (2026-10-24) and iloader 2.4.0 have it. Its /v3/client_info names an old Mac
+// (MacBookPro13,3, OS X 10.12.6, akd); that Mac is now refused before the password (-22410), so the client identity is overridden
+// to a current Mac in remote_anisette_v3 (adi_proxy::CLIENT_INFO_HEADER). Since 12 October 2026 Apple refused a sign-in whose
 // anisette was made by Android code under a Mac's name (-80045, docs/supporter.md); this server's held for those tools for days
 // (checked daily from 2026-10-26, "Kolla om Apple-inloggningen för sideloading är lagad").
 pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";

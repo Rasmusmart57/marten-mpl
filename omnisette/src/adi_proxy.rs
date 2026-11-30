@@ -121,9 +121,12 @@ pub trait ConfigurableADIProxy: ADIProxy {
     fn set_provisioning_path(&mut self, path: &str) -> Result<(), ADIError>;
 }
 
-pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.300.31 Darwin/27.3.0";
+// Marten: a current Mac. From 2026-11-19 gsa.apple.com answered 503 to `<macOS;` client info, and the old `Mac OS X;10.12.6`
+// Mac the anisette server reports was then refused before the password with -22410. A current Mac OS X build is accepted
+// (iloader 2.4.3, github.com/nab138/iloader PR #1205); bump this and AKD_USER_AGENT together when Apple stops accepting it.
 pub const CLIENT_INFO_HEADER: &str =
-    "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    "<MacBookAir10,1> <Mac OS X;27.3;26C5035r> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 pub const DS_ID: i64 = -2;
 pub const IDENTIFIER_LENGTH: usize = 16;
 pub type Identifier = [u8; IDENTIFIER_LENGTH];

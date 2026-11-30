@@ -36,11 +36,11 @@ pub async fn parse_response(
     }
 }
 
-/// Marten: the identity every GrandSlam (gsa.apple.com) sign-in and token request gives, Impactor 2.7.2's (upstream's own,
-/// macOS 10.14's akd), which goes with the Mac the anisette server names. From 2026-10-13 to 2026-11-03 it was AltSign's
-/// "AuthKit/1 (Macintosh; OS X 26.5.2) (com.apple.dt.Xcode/26.0)", a guess while Apple refused every tool; nothing showed it helped,
-/// and the tools that work again send this.
-pub const GSA_USER_AGENT: &str = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0";
+/// Marten: the akd user agent every GrandSlam (gsa.apple.com) sign-in and token request gives, of the same current Mac the
+/// anisette client now names (omnisette::adi_proxy::AKD_USER_AGENT). It was macOS 10.14's akd (Impactor 2.7.2's) until 2026-11-30,
+/// when Apple refused the old Mac before the password with -22410; a current Mac is accepted (iloader 2.4.3). Bump it with the
+/// anisette identity.
+pub const GSA_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.300.31 Darwin/27.3.0";
 
 pub fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
     let res = match res.get("Status") {

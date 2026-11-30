@@ -93,6 +93,10 @@ pub struct AnisetteState {
         deserialize_with = "bin_deserialize_opt"
     )]
     adi_pb: Option<Vec<u8>>,
+    // Marten: the client identity adi_pb was provisioned under. A state file from before this field decodes with None, so it
+    // counts as a changed identity and re-provisions once (see get_anisette_headers).
+    #[serde(default)]
+    client_info: Option<String>,
 }
 
 impl Default for AnisetteState {
@@ -100,6 +104,7 @@ impl Default for AnisetteState {
         AnisetteState {
             keychain_identifier: rand::random::<[u8; 16]>(),
             adi_pb: None,
+            client_info: None,
         }
     }
 }
@@ -180,16 +185,38 @@ fn make_reqwest() -> Result<Client, AnisetteError> {
     Ok(crate::verified_client().build()?)
 }
 
+// Marten: the machine identity (keychain identifier and adi_pb) is this user's alone (security scan 2026-10-26, F53), so the
+// state file is 0o600. Both write paths go through here so neither leaves it readable by others.
+fn write_state(config_path: &std::path::Path, state: &AnisetteState) -> Result<(), AnisetteError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    plist::to_writer_xml(options.open(config_path)?, state)?;
+    Ok(())
+}
+
 impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
         let path = format!("{}/v3/client_info", url);
         let http_client = make_reqwest()?;
-        let client_info = http_client
+        // Marten: the fetch stays so an unreachable server still fails here, but its answer is discarded. The server reports an
+        // old Mac (OS X 10.12.6) that Apple's account layer now refuses before the password (-22410, 2026-11-30); send a current
+        // Mac instead (adi_proxy::CLIENT_INFO_HEADER / AKD_USER_AGENT), as iloader 2.4.3 does (github.com/nab138/iloader PR #1205).
+        // The override stays until the anisette servers report a current Mac themselves.
+        http_client
             .get(path)
             .send()
             .await?
             .json::<AnisetteClientInfo>()
             .await?;
+        let client_info = AnisetteClientInfo {
+            client_info: crate::adi_proxy::CLIENT_INFO_HEADER.to_string(),
+            user_agent: crate::adi_proxy::AKD_USER_AGENT.to_string(),
+        };
         Ok(AnisetteClient { client_info, url })
     }
 
@@ -281,8 +308,8 @@ impl AnisetteClient {
         debug!("Provisioning Anisette");
         let http_client = make_reqwest()?;
         let resp = self
-            // Marten: the URL bag is looked up as a Mac, whatever the server's client says; provisioning then goes as the server's
-            // client (Impactor 2.7.2's LOOKUP_CLIENT_INFO, the same text as `CLIENT_INFO_HEADER`).
+            // Marten: the URL bag is looked up as the current Mac (CLIENT_INFO_HEADER); provisioning then goes as the same Mac,
+            // since client_info is overridden to it in AnisetteClient::new.
             .build_apple_request(
                 &state,
                 http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
@@ -498,18 +525,16 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         }
 
         let state = self.state.as_mut().unwrap();
+        // Marten: adi_pb was provisioned under one client identity. When that identity changes — Apple refused the old Mac
+        // version before the password with -22410 (2026-11-30) — the saved data is stale, so re-provision under the new one.
+        // iloader 2.4.3's auto-reset (github.com/nab138/iloader PR #1205, #1243).
+        if state.client_info.as_deref() != Some(crate::adi_proxy::CLIENT_INFO_HEADER) {
+            state.adi_pb = None;
+        }
         if !state.is_provisioned() {
             client.provision(state).await?;
-            // Marten: the machine identity (keychain identifier and adi_pb), this user's alone (Marten's security scan of
-            // 2026-10-26, F53): written with the default mode, it was readable by others.
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            plist::to_writer_xml(options.open(&config_path)?, state)?;
+            state.client_info = Some(crate::adi_proxy::CLIENT_INFO_HEADER.to_string());
+            write_state(&config_path, state)?;
         }
         let data = match client.get_headers(&state).await {
             Ok(data) => data,
@@ -517,7 +542,7 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
                 if matches!(err, AnisetteError::AnisetteNotProvisioned) {
                     state.adi_pb = None;
                     client.provision(state).await?;
-                    plist::to_file_xml(config_path, state)?;
+                    write_state(&config_path, state)?;
                     client.get_headers(&state).await?
                 } else {
                     panic!()
