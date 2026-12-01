@@ -97,16 +97,34 @@ impl AnisetteData {
         plist
     }
 
+    // Marten: the name is matched in any case, the value is returned as it is. Upstream lowercased the value too, and
+    // gsa.apple.com answers a lowercased X-MMe-Client-Info with 403 before the password is checked.
     pub fn get_header(&self, header: &str) -> Result<String, Error> {
-        let headers = self
-            .generate_headers(true, true, true)
-            .iter()
-            .map(|(k, v)| (k.to_lowercase(), v.to_lowercase()))
-            .collect::<HashMap<String, String>>();
+        self.generate_headers(true, true, true)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(header))
+            .map(|(_, v)| v)
+            .ok_or(Error::DeveloperSessionRequestFailed)
+    }
+}
 
-        match headers.get(&header.to_lowercase()) {
-            Some(v) => Ok(v.to_string()),
-            None => Err(Error::DeveloperSessionRequestFailed),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_value_keeps_its_case() {
+        let client_info = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let data = AnisetteData {
+            base_headers: HashMap::from([
+                ("X-Mme-Client-Info".to_string(), client_info.to_string()),
+                ("X-Apple-Locale".to_string(), "en_US".to_string()),
+            ]),
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::new(),
+        };
+        assert_eq!(data.get_header("x-mme-client-info").unwrap(), client_info);
+        assert_eq!(data.get_header("X-APPLE-LOCALE").unwrap(), "en_US");
+        assert!(data.get_header("x-missing").is_err());
     }
 }
