@@ -70,16 +70,18 @@ impl Account {
         // Cached so the caller can be offered an SMS fallback even when a trusted
         // device handled the push. Fetched lazily the first time 2FA is needed.
         let mut trusted_phone_numbers: Vec<TrustedPhoneNumber> = Vec::new();
+        let mut wrong_codes = 0;
 
         loop {
             match response {
                 LoginState::NeedsDevice2FA => {
-                    response = _self.send_2fa_to_devices().await?;
+                    // Marten, as isideload: the numbers are read before the push, so the code on the devices is the last one asked.
                     if trusted_phone_numbers.is_empty() {
                         if let Ok(extras) = _self.get_auth_extras().await {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
                         }
                     }
+                    response = _self.send_2fa_to_devices().await?;
                 }
                 LoginState::Needs2FAVerification => {
                     // Marten, as Impactor 2.7.2: a 409 (below) reaches this without the device step, so the numbers are fetched here.
@@ -96,7 +98,7 @@ impl Account {
                         Error::AuthSrpWithMessage(0, format!("Failed to get 2FA code: {}", e))
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
-                            response = _self.verify_2fa(code).await?
+                            response = retry_wrong_code(_self.verify_2fa(code).await, &mut wrong_codes, LoginState::Needs2FAVerification)?
                         }
                         TwoFactorAction::SendSms(id) => {
                             response = _self.send_sms_2fa_to_devices(id).await?
@@ -104,13 +106,22 @@ impl Account {
                     }
                 }
                 LoginState::NeedsSMS2FA => {
-                    if trusted_phone_numbers.is_empty() {
-                        if let Ok(extras) = _self.get_auth_extras().await {
+                    // Marten: Apple's /auth answers 201 when it has just texted a code itself (get_auth_extras). Asking for another
+                    // then sent a second text at once, and the first code, the one typed, no longer worked (Bad2faCode).
+                    let mut already_sent = None;
+                    if let Ok(extras) = _self.get_auth_extras().await {
+                        if trusted_phone_numbers.is_empty() {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
                         }
+                        already_sent = extras.new_state;
                     }
-                    let id = trusted_phone_numbers.first().map(|p| p.id).unwrap_or(1);
-                    response = _self.send_sms_2fa_to_devices(id).await?;
+                    response = match already_sent {
+                        Some(state) => state,
+                        None => {
+                            let id = trusted_phone_numbers.first().map(|p| p.id).unwrap_or(1);
+                            _self.send_sms_2fa_to_devices(id).await?
+                        }
+                    };
                 }
                 LoginState::NeedsSMS2FAVerification(body) => {
                     let request = TwoFactorRequest {
@@ -124,7 +135,8 @@ impl Account {
                         )
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
-                            response = _self.verify_sms_2fa(code, body).await?
+                            let again = LoginState::NeedsSMS2FAVerification(body.clone());
+                            response = retry_wrong_code(_self.verify_sms_2fa(code, body).await, &mut wrong_codes, again)?
                         }
                         TwoFactorAction::SendSms(id) => {
                             response = _self.send_sms_2fa_to_devices(id).await?
@@ -311,5 +323,34 @@ impl Account {
             *locked = locked.refresh().await.unwrap();
         }
         locked.clone()
+    }
+}
+
+/// Marten, as isideload: a mistyped two-factor code asks for the code again, up to three times, instead of ending the sign-in.
+fn retry_wrong_code(result: Result<LoginState, Error>, wrong_codes: &mut u32, again: LoginState) -> Result<LoginState, Error> {
+    match result {
+        Err(Error::Bad2faCode) if *wrong_codes < 2 => {
+            *wrong_codes += 1;
+            Ok(again)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_code_is_asked_again_twice_then_ends_the_sign_in() {
+        let mut wrong = 0;
+        for _ in 0..2 {
+            let state = retry_wrong_code(Err(Error::Bad2faCode), &mut wrong, LoginState::Needs2FAVerification);
+            assert!(matches!(state, Ok(LoginState::Needs2FAVerification)));
+        }
+        let state = retry_wrong_code(Err(Error::Bad2faCode), &mut wrong, LoginState::Needs2FAVerification);
+        assert!(matches!(state, Err(Error::Bad2faCode)));
+        let state = retry_wrong_code(Ok(LoginState::NeedsLogin), &mut wrong, LoginState::Needs2FAVerification);
+        assert!(matches!(state, Ok(LoginState::NeedsLogin)));
     }
 }

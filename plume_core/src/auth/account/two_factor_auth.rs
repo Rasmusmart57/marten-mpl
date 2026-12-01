@@ -6,6 +6,25 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::auth::{Account, AuthenticationExtras, LoginState, PhoneNumber, VerifyBody, VerifyCode};
 
+/// Apple's "Incorrect verification code", from both the device and the SMS check.
+const WRONG_CODE: i64 = -21669;
+
+/// The first `serviceErrors` entry of a two-factor answer, as (code, message).
+fn service_error(text: &str) -> Option<(String, String)> {
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    let first = json.get("serviceErrors")?.as_array()?.first()?;
+    let code = first.get("code")?.as_str()?.to_string();
+    let message = first.get("message").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+    Some((code, message))
+}
+
+fn service_error_text(text: &str) -> String {
+    match service_error(text) {
+        Some((code, message)) => format!("{code} {message}"),
+        None => text.chars().take(300).collect(),
+    }
+}
+
 impl Account {
     pub async fn send_2fa_to_devices(&self) -> Result<LoginState, Error> {
         let headers = self.build_2fa_headers(false).await;
@@ -49,9 +68,16 @@ impl Account {
         let status_code = res.status();
 
         if !status_code.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            // Marten, as isideload: 412 is a code already sent and still waiting, -22979/-22981 Apple refusing to send another
+            // while the last one is valid. Either way the code the person has is the one to type, so no error.
+            let code = service_error(&text).map(|(code, _)| code);
+            if status_code.as_u16() == 412 || matches!(code.as_deref(), Some("-22979" | "-22981")) {
+                return Ok(LoginState::NeedsSMS2FAVerification(body));
+            }
             return Err(Error::AuthSrpWithMessage(
                 status_code.as_u16() as i64,
-                "Failed to send SMS 2FA to devices".to_string(),
+                format!("Failed to send SMS 2FA to devices: {}", service_error_text(&text)),
             ));
         }
 
@@ -98,9 +124,10 @@ impl Account {
 
         let res: plist::Dictionary = plist::from_bytes(res.text().await?.as_bytes())?;
 
-        super::check_error(&res)?;
-
-        Ok(LoginState::NeedsLogin)
+        match super::check_error(&res) {
+            Err(Error::AuthSrpWithMessage(WRONG_CODE, _)) => Err(Error::Bad2faCode),
+            other => other.map(|_| LoginState::NeedsLogin),
+        }
     }
 
     pub async fn verify_sms_2fa(
@@ -120,10 +147,13 @@ impl Account {
 
         let status_code = res.status();
 
-        // TODO: 423 http code may occur, in this case we to ask for sending
-        // last code sent (unlikely it would even work), or try again later
         if !status_code.is_success() {
-            return Err(Error::Bad2faCode);
+            let text = res.text().await.unwrap_or_default();
+            if service_error(&text).is_some_and(|(code, _)| code == WRONG_CODE.to_string()) {
+                return Err(Error::Bad2faCode);
+            }
+            // Marten: any other refusal (a locked or expired code, a 423) is said in Apple's words, not as a wrong code.
+            return Err(Error::AuthSrpWithMessage(status_code.as_u16() as i64, service_error_text(&text)));
         }
 
         Ok(LoginState::NeedsLogin)
@@ -164,5 +194,19 @@ impl Account {
         }
 
         headers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_error_is_read_from_apples_answer() {
+        let text = r#"{"serviceErrors":[{"code":"-21669","title":"Incorrect Code","message":"Incorrect verification code."}]}"#;
+        assert_eq!(service_error(text), Some(("-21669".to_string(), "Incorrect verification code.".to_string())));
+        assert_eq!(service_error_text(text), "-21669 Incorrect verification code.");
+        assert_eq!(service_error("<html>"), None);
+        assert_eq!(service_error_text("<html>"), "<html>");
     }
 }
