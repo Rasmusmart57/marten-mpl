@@ -18,6 +18,23 @@ public final class ASSTrackRenderer {
     public struct Picture {
         public let image: CGImage
         public let frame: CGRect
+
+        /// `frame`, drawn on a `canvas` (`ASSTrackRenderer.canvas`) and shown on a view of `view`, in the view's units.
+        public func frame(drawnOn canvas: CGSize, shownIn view: CGSize) -> CGRect {
+            guard canvas.width > 0, canvas.height > 0 else { return .zero }
+            let x = view.width / canvas.width, y = view.height / canvas.height
+            return CGRect(x: frame.minX * x, y: frame.minY * y, width: frame.width * x, height: frame.height * y)
+        }
+    }
+
+    /// The size libass draws at, in pixels, for a picture of `view` pixels on a screen of `screen` pixels: the picture at the
+    /// largest it gets on that screen, whichever way the screen is turned, so a phone in portrait draws what it will show when
+    /// turned and only scales it. A picture already that large, or zoomed past it, is drawn at its own size.
+    public static func canvas(view: CGSize, screen: CGSize) -> CGSize {
+        let long = max(screen.width, screen.height), short = min(screen.width, screen.height)
+        guard view.width >= 1, view.height >= 1, short >= 1 else { return view }
+        let grow = max(min(long / view.width, short / view.height), min(short / view.width, long / view.height))
+        return grow <= 1.01 ? view : CGSize(width: (view.width * grow).rounded(), height: (view.height * grow).rounded())
     }
 
     private let library: OpaquePointer
@@ -98,7 +115,7 @@ public final class ASSTrackRenderer {
         }
     }
 
-    /// Where it draws: `pixels`, the picture's rectangle on screen in pixels; `video`, the video's coded size, which the script's
+    /// Where it draws: `pixels`, the size to draw at (`canvas`); `video`, the video's coded size, which the script's
     /// own coordinates are mapped from; `fontScale`, the person's size for dialogue, 1 as written. Signs, karaoke and anything
     /// placed by the script keep their size, as mpv draws them (`--sub-ass-override=scale` and `--sub-scale-signs=no`, its
     /// defaults: the Windows and Linux apps).

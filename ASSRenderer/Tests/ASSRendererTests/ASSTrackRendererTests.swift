@@ -100,4 +100,67 @@ final class ASSTrackRendererTests: XCTestCase {
         XCTAssertEqual(ASSTrackRenderer.dividedBy255(0), 0)
     }
 
+
+    /// Turning the phone with lines on screen must not change libass's frame size: a new size places every line on screen again
+    /// in file order, and two stacked lines swapped places (a user's anime OP on the iPhone).
+    func testTurningAPhoneWithLinesShowingKeepsTheSize() {
+        let screen = CGSize(width: 1179, height: 2556)
+        var canvas = ASSCanvas()
+        let portrait = canvas.update(view: CGSize(width: 1179, height: 663), screen: screen, showing: false)
+        XCTAssertEqual(portrait, CGSize(width: 2097, height: 1179))
+        XCTAssertEqual(canvas.update(view: CGSize(width: 2096, height: 1179), screen: screen, showing: true), portrait)
+        XCTAssertEqual(canvas.update(view: CGSize(width: 1179, height: 663), screen: screen, showing: true), portrait)
+    }
+
+    /// A picture that grows (Fit to Fill) is drawn again at its size, never blown up soft; one that shrinks keeps the size.
+    func testAGrowingPictureIsDrawnAgainAndAShrinkingOneKeepsTheSize() {
+        let screen = CGSize(width: 1179, height: 2556)
+        var canvas = ASSCanvas()
+        let fit = canvas.update(view: CGSize(width: 2096, height: 1179), screen: screen, showing: false)
+        XCTAssertEqual(fit, CGSize(width: 2096, height: 1179))
+        let fill = CGSize(width: 2556, height: 1438)
+        XCTAssertEqual(canvas.update(view: fill, screen: screen, showing: true), fill)
+        XCTAssertEqual(canvas.update(view: CGSize(width: 2096, height: 1179), screen: screen, showing: true), fill)
+    }
+
+    /// A Stretch picture turned with lines on screen changes shape: drawn again, never stretched.
+    func testANewShapeIsDrawnAgainEvenWithLinesShowing() {
+        let screen = CGSize(width: 1179, height: 2556)
+        var canvas = ASSCanvas()
+        _ = canvas.update(view: CGSize(width: 2556, height: 1179), screen: screen, showing: false)
+        XCTAssertEqual(canvas.update(view: CGSize(width: 1179, height: 2556), screen: screen, showing: true),
+                       CGSize(width: 1179, height: 2556))
+    }
+
+    /// A picture that fills the screen is drawn at its own size, never scaled by a fraction of a percent (softer lines).
+    func testAPictureFillingTheScreenIsDrawnAtItsOwnSize() {
+        for (view, screen) in [(CGSize(width: 3840, height: 2160), CGSize(width: 3840, height: 2160)),
+                               (CGSize(width: 2096, height: 1179), CGSize(width: 1179, height: 2556)),
+                               (CGSize(width: 3024, height: 1701), CGSize(width: 3024, height: 1964)),
+                               (CGSize(width: 2360, height: 1328), CGSize(width: 1640, height: 2360)),
+                               (CGSize(width: 2556, height: 1179), CGSize(width: 1179, height: 2556))] {
+            XCTAssertEqual(ASSTrackRenderer.canvas(view: view, screen: screen), view)
+        }
+    }
+
+    func testAMacWindowIsDrawnAtTheFullScreenSize() {
+        XCTAssertEqual(ASSTrackRenderer.canvas(view: CGSize(width: 1600, height: 900), screen: CGSize(width: 3024, height: 1964)),
+                       CGSize(width: 3024, height: 1701))
+    }
+
+    func testAPictureZoomedPastTheScreenIsDrawnAtItsOwnSize() {
+        let zoomed = CGSize(width: 3492, height: 1964)
+        XCTAssertEqual(ASSTrackRenderer.canvas(view: zoomed, screen: CGSize(width: 3024, height: 1964)), zoomed)
+    }
+
+    func testAPictureOnTheCanvasIsScaledToTheView() throws {
+        let track = try renderer(width: 2096, height: 1179)
+        track.add(rawEventText: #"0,0,Default,,0,0,0,,{\an7\pos(960,540)}A"#, start: 1, end: 3)
+        let picture = try XCTUnwrap(track.render(at: 2).picture)
+        let canvas = CGSize(width: 2096, height: 1179), view = CGSize(width: 393, height: 221)
+        let placed = picture.frame(drawnOn: canvas, shownIn: view)
+        XCTAssertEqual(placed.minX / view.width, picture.frame.minX / canvas.width, accuracy: 0.0001)
+        XCTAssertEqual(placed.minY / view.height, picture.frame.minY / canvas.height, accuracy: 0.0001)
+        XCTAssertEqual(placed.width / view.width, picture.frame.width / canvas.width, accuracy: 0.0001)
+    }
 }
