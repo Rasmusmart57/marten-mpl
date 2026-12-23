@@ -46,8 +46,9 @@ macro_rules! plist_get_string {
 /// Marten: Apple's "This action could not be completed due to possible environment mismatch", said of the machine identity at the
 /// sign-in's first step since 2026-12-22 (SideStore/SideStore#1842, nab138/iloader#1591).
 const IDENTITY_REFUSED: i64 = -29004;
-/// How many new identities one sign-in may try after the computer's own: four first steps in all, none of which holds the password.
-const NEW_IDENTITIES: u32 = 3;
+/// How many new identities one sign-in may try after the computer's own: seven first steps in all, none of which holds the password.
+/// Six, since the first real sign-in seen had two refused before one was taken; each takes about four seconds.
+const NEW_IDENTITIES: u32 = 6;
 
 impl Account {
     pub async fn login(
@@ -426,12 +427,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_identity_is_replaced_at_most_three_times() {
+    async fn a_refused_identity_is_replaced_at_most_six_times() {
         assert!(matches!(tried(NEW_IDENTITIES, &[0]).await, (1, 0, Ok(()))), "an accepted identity is left alone");
         assert!(matches!(tried(NEW_IDENTITIES, &[-29004, 0]).await, (2, 1, Ok(()))));
-        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -29004, -29004, 0]).await, (4, 3, Ok(()))));
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -29004, -29004, -29004, -29004, -29004, 0]).await, (7, 6, Ok(()))));
         assert!(matches!(tried(0, &[-29004, 0]).await, (1, 0, Err(_))), "none once a two-factor code was taken");
-        assert!(matches!(tried(NEW_IDENTITIES, &[-29004; 9]).await, (4, 3, Err(Error::AuthSrpWithMessage(-29004, _)))));
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004; 9]).await, (7, 6, Err(Error::AuthSrpWithMessage(-29004, _)))));
     }
 
     #[tokio::test]
