@@ -29,7 +29,7 @@ pub async fn parse_response(
     if !status.is_success() && res.get("Response").is_none() {
         return Err(Error::GeneralHttpError { url, status: status.as_u16() });
     }
-    let res: plist::Value = res.get("Response").unwrap().to_owned();
+    let res: plist::Value = res.get("Response").ok_or(Error::Parse)?.to_owned();
     match res {
         plist::Value::Dictionary(dict) => Ok(dict),
         _ => Err(crate::Error::Parse),
@@ -46,11 +46,11 @@ pub fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
         _ => &res,
     };
 
-    if res.get("ec").unwrap().as_signed_integer().unwrap() != 0 {
-        return Err(Error::AuthSrpWithMessage(
-            res.get("ec").unwrap().as_signed_integer().unwrap().into(),
-            res.get("em").unwrap().as_string().unwrap().to_owned(),
-        ));
+    // Marten: an answer with no code at all is not read as a success, and does not panic.
+    let code = res.get("ec").and_then(plist::Value::as_signed_integer).ok_or(Error::Parse)?;
+    if code != 0 {
+        let message = res.get("em").and_then(plist::Value::as_string).unwrap_or_default().to_owned();
+        return Err(Error::AuthSrpWithMessage(code, message));
     }
 
     Ok(())

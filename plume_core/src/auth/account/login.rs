@@ -43,6 +43,12 @@ macro_rules! plist_get_string {
     }};
 }
 
+/// Marten: Apple's "This action could not be completed due to possible environment mismatch", said of the machine identity at the
+/// sign-in's first step since 2026-12-22 (SideStore/SideStore#1842, nab138/iloader#1591).
+const IDENTITY_REFUSED: i64 = -29004;
+/// How many new identities one sign-in may try after the computer's own: four first steps in all, none of which holds the password.
+const NEW_IDENTITIES: u32 = 3;
+
 impl Account {
     pub async fn login(
         appleid_closure: impl Fn() -> Result<(String, String), String>,
@@ -66,11 +72,13 @@ impl Account {
             Error::AuthSrpWithMessage(0, format!("Failed to get Apple ID credentials: {}", e))
         })?;
 
-        let mut response = _self.login_email_pass(&username, &password).await?;
+        let mut response = _self.login_email_pass(&username, &password, NEW_IDENTITIES).await?;
         // Cached so the caller can be offered an SMS fallback even when a trusted
         // device handled the push. Fetched lazily the first time 2FA is needed.
         let mut trusted_phone_numbers: Vec<TrustedPhoneNumber> = Vec::new();
         let mut wrong_codes = 0;
+        // Marten: whether the last code typed was wrong, so the caller can say why it asks again.
+        let mut last_was_wrong = false;
 
         loop {
             match response {
@@ -93,12 +101,15 @@ impl Account {
                     let request = TwoFactorRequest {
                         method: TwoFactorMethod::Device,
                         trusted_phone_numbers: trusted_phone_numbers.clone(),
+                        wrong_code: last_was_wrong,
                     };
                     match tfa_closure(request).map_err(|e| {
                         Error::AuthSrpWithMessage(0, format!("Failed to get 2FA code: {}", e))
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
-                            response = retry_wrong_code(_self.verify_2fa(code).await, &mut wrong_codes, LoginState::Needs2FAVerification)?
+                            let before = wrong_codes;
+                            response = retry_wrong_code(_self.verify_2fa(code).await, &mut wrong_codes, LoginState::Needs2FAVerification)?;
+                            last_was_wrong = wrong_codes > before;
                         }
                         TwoFactorAction::SendSms(id) => {
                             response = _self.send_sms_2fa_to_devices(id).await?
@@ -127,6 +138,7 @@ impl Account {
                     let request = TwoFactorRequest {
                         method: TwoFactorMethod::Sms,
                         trusted_phone_numbers: trusted_phone_numbers.clone(),
+                        wrong_code: last_was_wrong,
                     };
                     match tfa_closure(request).map_err(|e| {
                         Error::AuthSrpWithMessage(
@@ -136,7 +148,9 @@ impl Account {
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
                             let again = LoginState::NeedsSMS2FAVerification(body.clone());
-                            response = retry_wrong_code(_self.verify_sms_2fa(code, body).await, &mut wrong_codes, again)?
+                            let before = wrong_codes;
+                            response = retry_wrong_code(_self.verify_sms_2fa(code, body).await, &mut wrong_codes, again)?;
+                            last_was_wrong = wrong_codes > before;
                         }
                         TwoFactorAction::SendSms(id) => {
                             response = _self.send_sms_2fa_to_devices(id).await?
@@ -144,7 +158,8 @@ impl Account {
                     }
                 }
                 LoginState::NeedsLogin => {
-                    response = _self.login_email_pass(&username, &password).await?
+                    // Marten: no new identity here, Apple has just taken a two-factor code for this one and would ask for another.
+                    response = _self.login_email_pass(&username, &password, 0).await?
                 }
                 LoginState::LoggedIn => return Ok(_self),
                 LoginState::NeedsExtraStep(step) => {
@@ -162,65 +177,32 @@ impl Account {
         &mut self,
         username: &str,
         password: &str,
+        new_identities: u32,
     ) -> Result<LoginState, Error> {
         let username_for_spd = username.to_string().to_lowercase();
         let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
-        let anisette = self.get_anisette().await;
+        // Marten: a refused machine identity is replaced here, before the password is used. The new one is written to disk when
+        // the whole sign-in is through (`DeveloperSession::keep_identity`).
+        let first = with_accepted_identity(
+            new_identities,
+            async || self.first_step(&username_for_spd, &a_pub).await,
+            async || {
+                let mut locked = self.anisette.lock().await;
+                *locked = AnisetteData::with_new_identity(locked.config.clone()).await?;
+                Ok(())
+            },
+        )
+        .await?;
+        let FirstStep { res, anisette, mut gsa_headers, header } = first;
 
-        let mut gsa_headers = HeaderMap::new();
-        gsa_headers.insert(
-            "Content-Type",
-            HeaderValue::from_str("text/x-xml-plist").unwrap(),
-        );
-        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
-        gsa_headers.insert(
-            "User-Agent",
-            HeaderValue::from_static(super::GSA_USER_AGENT),
-        );
-        gsa_headers.insert(
-            "X-MMe-Client-Info",
-            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
-        );
-
-        let header = RequestHeader {
-            version: "1.0.1".to_string(),
-        };
-        let init_body = InitRequestBody {
-            a_pub: plist::Value::Data(a_pub),
-            cpd: anisette.to_plist(true, false, false),
-            operation: "init".to_string(),
-            ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
-            username: username_for_spd.clone(),
-        };
-
-        let init_packet = InitRequest {
-            header: header.clone(),
-            request: init_body,
-        };
-
-        let mut buffer = Vec::new();
-        plist::to_writer_xml(&mut buffer, &init_packet)?;
-
-        let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
-            .body(buffer)
-            .send()
-            .await;
-
-        let res = parse_response(res).await?;
-        // Marten: say which step Apple refused, so a sign-in error points at the start (before the password is used) or at
-        // the proof (the password and its protocol).
-        check_error(&res).inspect_err(|e| log::warn!("Apple refused the sign-in's first step: {e:?}"))?;
-
-        let salt = res.get("s").unwrap().as_data().unwrap();
-        let b_pub = res.get("B").unwrap().as_data().unwrap();
-        let iters = res.get("i").unwrap().as_signed_integer().unwrap();
-        let c = res.get("c").unwrap().as_string().unwrap();
+        // Marten: an answer without what it should hold is an error. A panic ends the whole helper with nothing said.
+        let salt = res.get("s").and_then(Value::as_data).ok_or(Error::Parse)?;
+        let b_pub = res.get("B").and_then(Value::as_data).ok_or(Error::Parse)?;
+        let iters = res.get("i").and_then(Value::as_signed_integer).ok_or(Error::Parse)?;
+        let c = res.get("c").and_then(Value::as_string).ok_or(Error::Parse)?;
 
         // Marten: Apple names the password protocol it wants in "sp". For "s2k_fo" the SHA-256 of the password goes into
         // PBKDF2 as its lowercase hex text, for "s2k" as raw bytes (AltSign's GSAContext.makeX, Apple's AuthKit). Upstream
@@ -241,7 +223,7 @@ impl Account {
 
         let verifier = srp_client
             .process_reply(&a, username_for_spd.as_bytes(), &password_buf, salt, b_pub)
-            .unwrap();
+            .map_err(|_| Error::Parse)?;
 
         let challenge_body = ChallengeRequestBody {
             m: plist::Value::Data(verifier.proof().to_vec()),
@@ -272,12 +254,12 @@ impl Account {
         let res = parse_response(res).await?;
         check_error(&res).inspect_err(|e| log::warn!("Apple refused the password proof: {e:?}"))?;
 
-        let m2 = res.get("M2").unwrap().as_data().unwrap();
-        verifier.verify_server(m2).unwrap();
+        let m2 = res.get("M2").and_then(Value::as_data).ok_or(Error::Parse)?;
+        verifier.verify_server(m2).map_err(|_| Error::Parse)?;
 
-        let spd_encrypted = res.get("spd").unwrap().as_data().unwrap();
+        let spd_encrypted = res.get("spd").and_then(Value::as_data).ok_or(Error::Parse)?;
         let spd_decrypted = super::decrypt_cbc(&verifier, spd_encrypted);
-        let mut spd: Dictionary = plist::from_bytes(&spd_decrypted).unwrap();
+        let mut spd: Dictionary = plist::from_bytes(&spd_decrypted)?;
 
         if !spd.contains_key("appleId") {
             spd.insert(
@@ -288,7 +270,7 @@ impl Account {
 
         self.spd = Some(spd);
 
-        let status = res.get("Status").unwrap().as_dictionary().unwrap();
+        let status = res.get("Status").and_then(Value::as_dictionary).ok_or(Error::Parse)?;
         if let Some(Value::String(auth_type)) = status.get("au") {
             return match auth_type.as_str() {
                 "trustedDeviceSecondaryAuth" => Ok(LoginState::NeedsDevice2FA),
@@ -305,6 +287,59 @@ impl Account {
         Ok(LoginState::LoggedIn)
     }
 
+    /// Marten: the sign-in's first step (SRP init), in a function of its own so it can be asked again under another identity.
+    async fn first_step(&self, username: &str, a_pub: &[u8]) -> Result<FirstStep, Error> {
+        let anisette = self.get_anisette().await?;
+
+        let mut gsa_headers = HeaderMap::new();
+        gsa_headers.insert(
+            "Content-Type",
+            HeaderValue::from_str("text/x-xml-plist").unwrap(),
+        );
+        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+        gsa_headers.insert(
+            "User-Agent",
+            HeaderValue::from_static(super::GSA_USER_AGENT),
+        );
+        gsa_headers.insert(
+            "X-MMe-Client-Info",
+            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
+        );
+
+        let header = RequestHeader {
+            version: "1.0.1".to_string(),
+        };
+        let init_body = InitRequestBody {
+            a_pub: plist::Value::Data(a_pub.to_vec()),
+            cpd: anisette.to_plist(true, false, false),
+            operation: "init".to_string(),
+            ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
+            username: username.to_string(),
+        };
+
+        let init_packet = InitRequest {
+            header: header.clone(),
+            request: init_body,
+        };
+
+        let mut buffer = Vec::new();
+        plist::to_writer_xml(&mut buffer, &init_packet)?;
+
+        let res = self
+            .client
+            .post(GSA_ENDPOINT)
+            .headers(gsa_headers.clone())
+            .body(buffer)
+            .send()
+            .await;
+
+        let res = parse_response(res).await?;
+        // Marten: say which step Apple refused, so a sign-in error points at the start (before the password is used) or at
+        // the proof (the password and its protocol).
+        check_error(&res).inspect_err(|e| log::warn!("Apple refused the sign-in's first step: {e:?}"))?;
+        Ok(FirstStep { res, anisette, gsa_headers, header })
+    }
+
     pub fn get_pet(&self) -> Option<String> {
         let base = self.spd.as_ref().unwrap();
         let token = base.get("t")?.as_dictionary()?;
@@ -317,12 +352,40 @@ impl Account {
         (plist_get_string!(base, "fn"), plist_get_string!(base, "ln"))
     }
 
-    pub async fn get_anisette(&self) -> AnisetteData {
+    pub async fn get_anisette(&self) -> Result<AnisetteData, Error> {
         let mut locked = self.anisette.lock().await;
         if locked.needs_refresh() {
-            *locked = locked.refresh().await.unwrap();
+            *locked = locked.refresh().await?;
         }
-        locked.clone()
+        Ok(locked.clone())
+    }
+}
+
+/// Marten: Apple's answer to the sign-in's first step, and what the second one sends again.
+struct FirstStep {
+    res: Dictionary,
+    anisette: AnisetteData,
+    gsa_headers: HeaderMap,
+    header: RequestHeader,
+}
+
+/// Marten: `ask`, and again after `replace` each time Apple refuses the machine identity itself, at most `limit` times. Any other
+/// answer ends it.
+async fn with_accepted_identity<T>(
+    limit: u32,
+    ask: impl AsyncFn() -> Result<T, Error>,
+    replace: impl AsyncFn() -> Result<(), Error>,
+) -> Result<T, Error> {
+    let mut made = 0;
+    loop {
+        match ask().await {
+            Err(Error::AuthSrpWithMessage(IDENTITY_REFUSED, _)) if made < limit => {
+                made += 1;
+                log::warn!("Apple refused this computer's identity; trying a new one ({made} of {limit})");
+                replace().await?;
+            }
+            answer => return answer,
+        }
     }
 }
 
@@ -340,6 +403,44 @@ fn retry_wrong_code(result: Result<LoginState, Error>, wrong_codes: &mut u32, ag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// Runs the first step against `answers`, one Apple code a try (0 is accepted). Returns the tries made, the identities made
+    /// and what came of it.
+    async fn tried(limit: u32, answers: &[i64]) -> (usize, usize, Result<(), Error>) {
+        let (tries, made) = (Cell::new(0), Cell::new(0));
+        let result = with_accepted_identity(
+            limit,
+            async || {
+                let code = answers[tries.get()];
+                tries.set(tries.get() + 1);
+                if code == 0 { Ok(()) } else { Err(Error::AuthSrpWithMessage(code, String::new())) }
+            },
+            async || {
+                made.set(made.get() + 1);
+                Ok(())
+            },
+        )
+        .await;
+        (tries.get(), made.get(), result)
+    }
+
+    #[tokio::test]
+    async fn a_refused_identity_is_replaced_at_most_three_times() {
+        assert!(matches!(tried(NEW_IDENTITIES, &[0]).await, (1, 0, Ok(()))), "an accepted identity is left alone");
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, 0]).await, (2, 1, Ok(()))));
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -29004, -29004, 0]).await, (4, 3, Ok(()))));
+        assert!(matches!(tried(0, &[-29004, 0]).await, (1, 0, Err(_))), "none once a two-factor code was taken");
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004; 9]).await, (4, 3, Err(Error::AuthSrpWithMessage(-29004, _)))));
+    }
+
+    #[tokio::test]
+    async fn another_refusal_makes_no_new_identity() {
+        for code in [-22406, -20209, -80045, -22410] {
+            assert!(matches!(tried(NEW_IDENTITIES, &[code, 0]).await, (1, 0, Err(_))), "{code}");
+        }
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -22406, 0]).await, (2, 1, Err(Error::AuthSrpWithMessage(-22406, _)))));
+    }
 
     #[test]
     fn a_wrong_code_is_asked_again_twice_then_ends_the_sign_in() {

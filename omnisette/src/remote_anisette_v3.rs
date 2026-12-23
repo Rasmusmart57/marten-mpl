@@ -185,6 +185,18 @@ fn make_reqwest() -> Result<Client, AnisetteError> {
     Ok(crate::verified_client().build()?)
 }
 
+// Marten: one text of Apple's answer to a provisioning request. An answer without it, a refusal, is an error with Apple's own words:
+// upstream unwrapped it, and the helper is built with panic = abort.
+fn apple_answer(text: &str, key: &str) -> Result<String, AnisetteError> {
+    let answer = plist::Value::from_reader(Cursor::new(text))?;
+    let response = answer.as_dictionary().and_then(|d| d.get("Response")).and_then(|r| r.as_dictionary());
+    if let Some(value) = response.and_then(|r| r.get(key)).and_then(|v| v.as_string()) {
+        return Ok(value.to_string());
+    }
+    let said = response.and_then(|r| r.get("Status")).and_then(|s| s.as_dictionary()).and_then(|s| s.get("em")).and_then(|m| m.as_string());
+    Err(anyhow::anyhow!("Apple's provisioning answer has no {key}: {}", said.unwrap_or("no reason given")).into())
+}
+
 // Marten: the machine identity (keychain identifier and adi_pb) is this user's alone (security scan 2026-10-26, F53), so the
 // state file is 0o600. Both write paths go through here so neither leaves it readable by others.
 fn write_state(config_path: &std::path::Path, state: &AnisetteState) -> Result<(), AnisetteError> {
@@ -286,7 +298,8 @@ impl AnisetteClient {
                 if message.contains("-45061") {
                     Err(AnisetteError::AnisetteNotProvisioned)
                 } else {
-                    panic!("Unknown error {}", message)
+                    // Marten: an error, not a panic: the helper is built with panic = abort, so it ended without a word.
+                    Err(anyhow::anyhow!("The anisette server answered: {message}").into())
                 }
             }
             AnisetteHeaders::Headers {
@@ -366,9 +379,11 @@ impl AnisetteClient {
         }
 
         loop {
-            let Some(Ok(data)) = connection.next().await else {
-                continue;
+            // Marten: a connection that ended or failed ends the provisioning. Upstream asked it again for ever.
+            let Some(data) = connection.next().await else {
+                return Err(AnisetteError::AnisetteNotProvisioned);
             };
+            let data = data?;
             if data.is_text() {
                 let txt = data.to_text().unwrap();
                 let msg: ProvisionInput = serde_json::from_str(txt)?;
@@ -398,18 +413,7 @@ impl AnisetteClient {
                             .await?;
                         let text = resp.text().await?;
 
-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let spim = protocol_val
-                            .as_dictionary()
-                            .unwrap()
-                            .get("Response")
-                            .unwrap()
-                            .as_dictionary()
-                            .unwrap()
-                            .get("spim")
-                            .unwrap()
-                            .as_string()
-                            .unwrap();
+                        let spim = apple_answer(&text, "spim")?;
 
                         debug!("GiveStartProvisioningData");
                         #[derive(Serialize)]
@@ -417,7 +421,7 @@ impl AnisetteClient {
                             spim: String, // base64
                         }
                         let spim = Spim {
-                            spim: spim.to_string(),
+                            spim,
                         };
                         connection
                             .send(Message::Text(serde_json::to_string(&spim)?.into()))
@@ -436,26 +440,16 @@ impl AnisetteClient {
                             .await?;
                         let text = resp.text().await?;
 
-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let response = protocol_val
-                            .as_dictionary()
-                            .unwrap()
-                            .get("Response")
-                            .unwrap()
-                            .as_dictionary()
-                            .unwrap();
+                        let (ptm, tk) = (apple_answer(&text, "ptm")?, apple_answer(&text, "tk")?);
 
                         debug!("GiveEndProvisioningData");
 
                         #[derive(Serialize)]
-                        struct EndProvisioning<'t> {
-                            ptm: &'t str,
-                            tk: &'t str,
+                        struct EndProvisioning {
+                            ptm: String,
+                            tk: String,
                         }
-                        let end_provisioning = EndProvisioning {
-                            ptm: response.get("ptm").unwrap().as_string().unwrap(),
-                            tk: response.get("tk").unwrap().as_string().unwrap(),
-                        };
+                        let end_provisioning = EndProvisioning { ptm, tk };
                         connection
                             .send(Message::Text(
                                 serde_json::to_string(&end_provisioning)?.into(),
@@ -484,6 +478,43 @@ pub struct RemoteAnisetteProviderV3 {
     pub state: Option<AnisetteState>,
     configuration_path: PathBuf,
     serial: String,
+}
+
+/// Marten: a machine identity made in place of one Apple refuses. It is only in memory until `keep`, so the one on disk, which
+/// a signed-in Apple Account goes on using, is not lost to a sign-in that never got through.
+#[derive(Default)]
+pub struct NewIdentity {
+    state: AnisetteState,
+}
+
+// Without the state: it is a secret, and this ends up in logs.
+impl std::fmt::Debug for NewIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NewIdentity")
+    }
+}
+
+impl NewIdentity {
+    /// A new keychain identifier and an adi_pb provisioned for it: adi_pb belongs to its identifier, so neither is kept alone.
+    pub async fn provision(config: &crate::AnisetteConfiguration) -> Result<NewIdentity, AnisetteError> {
+        let client = AnisetteClient::new(config.anisette_url_v3.clone()).await?;
+        let mut state = AnisetteState::new();
+        client.provision(&mut state).await?;
+        state.client_info = Some(crate::adi_proxy::CLIENT_INFO_HEADER.to_string());
+        Ok(NewIdentity { state })
+    }
+
+    /// Fresh headers for this identity, as `get_authentication_headers` gives them for the one on disk.
+    pub async fn headers(&self, config: &crate::AnisetteConfiguration) -> Result<HashMap<String, String>, AnisetteError> {
+        let client = AnisetteClient::new(config.anisette_url_v3.clone()).await?;
+        Ok(client.get_headers(&self.state).await?.get_headers(config.macos_serial.clone()))
+    }
+
+    /// Makes this the computer's identity, in place of the refused one.
+    pub fn keep(&self, config: &crate::AnisetteConfiguration) -> Result<(), AnisetteError> {
+        fs::create_dir_all(&config.configuration_path)?;
+        write_state(&config.configuration_path.join("state.plist"), &self.state)
+    }
 }
 
 impl RemoteAnisetteProviderV3 {
@@ -545,7 +576,7 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
                     write_state(&config_path, state)?;
                     client.get_headers(&state).await?
                 } else {
-                    panic!()
+                    return Err(err);
                 }
             }
         };
