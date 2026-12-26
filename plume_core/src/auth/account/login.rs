@@ -3,6 +3,7 @@ use plist::{Dictionary, Value};
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use srp::groups::G2048;
+use tokio::task::JoinSet;
 
 use crate::Error;
 
@@ -46,9 +47,12 @@ macro_rules! plist_get_string {
 /// Marten: Apple's "This action could not be completed due to possible environment mismatch", said of the machine identity at the
 /// sign-in's first step since 2026-12-22 (SideStore/SideStore#1842, nab138/iloader#1591).
 const IDENTITY_REFUSED: i64 = -29004;
-/// How many new identities one sign-in may try after the computer's own: seven first steps in all, none of which holds the password.
-/// Six, since the first real sign-in seen had two refused before one was taken; each takes about four seconds.
-const NEW_IDENTITIES: u32 = 6;
+/// How many new identities one sign-in may try after the computer's own; no first step holds the password. Apple took 9 of 72 new
+/// ones on 2026-12-26, so all sixty are refused about once in three thousand sign-ins, once in 180 at the 27 of 326 SideInstaller
+/// saw the day before.
+const NEW_IDENTITIES: usize = 60;
+/// How many of them are made at the same time: one takes about two seconds to make and a quarter of one to ask about.
+const MADE_AT_ONCE: usize = 4;
 
 impl Account {
     pub async fn login(
@@ -178,7 +182,7 @@ impl Account {
         &mut self,
         username: &str,
         password: &str,
-        new_identities: u32,
+        new_identities: usize,
     ) -> Result<LoginState, Error> {
         let username_for_spd = username.to_string().to_lowercase();
         let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
@@ -187,14 +191,12 @@ impl Account {
 
         // Marten: a refused machine identity is replaced here, before the password is used. The new one is written to disk when
         // the whole sign-in is through (`DeveloperSession::keep_identity`).
+        let config = self.anisette.lock().await.config.clone();
         let first = with_accepted_identity(
             new_identities,
             async || self.first_step(&username_for_spd, &a_pub).await,
-            async || {
-                let mut locked = self.anisette.lock().await;
-                *locked = AnisetteData::with_new_identity(locked.config.clone()).await?;
-                Ok(())
-            },
+            || AnisetteData::with_new_identity(config.clone()),
+            async |new| *self.anisette.lock().await = new,
         )
         .await?;
         let FirstStep { res, anisette, mut gsa_headers, header } = first;
@@ -306,6 +308,9 @@ impl Account {
             "X-MMe-Client-Info",
             HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
         );
+        // Marten: the app's name, in both steps. Since 2026-12-25 Apple answers -20970 to other tools' requests without one, before
+        // it looks at the account (altstoreio/AltStore#1922). Not yet to ours, measured with and without on 2026-12-26.
+        gsa_headers.insert("X-Apple-Client-App-Name", HeaderValue::from_static("Xcode"));
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -370,24 +375,48 @@ struct FirstStep {
     header: RequestHeader,
 }
 
-/// Marten: `ask`, and again after `replace` each time Apple refuses the machine identity itself, at most `limit` times. Any other
-/// answer ends it.
-async fn with_accepted_identity<T>(
-    limit: u32,
+/// Marten: `ask`, and when Apple refuses the machine identity itself, again under each new one from `make`, at most `limit`. They
+/// are made a few at a time and asked about one by one, as they come. Any other answer ends it, and so does nothing but failures
+/// from `make` (the anisette server is down).
+async fn with_accepted_identity<T, I, Making>(
+    limit: usize,
     ask: impl AsyncFn() -> Result<T, Error>,
-    replace: impl AsyncFn() -> Result<(), Error>,
-) -> Result<T, Error> {
-    let mut made = 0;
-    loop {
-        match ask().await {
-            Err(Error::AuthSrpWithMessage(IDENTITY_REFUSED, _)) if made < limit => {
-                made += 1;
-                log::warn!("Apple refused this computer's identity; trying a new one ({made} of {limit})");
-                replace().await?;
+    make: impl Fn() -> Making,
+    adopt: impl AsyncFn(I),
+) -> Result<T, Error>
+where
+    I: Send + 'static,
+    Making: Future<Output = Result<I, Error>> + Send + 'static,
+{
+    let mut answer = ask().await;
+    let mut to_make = limit;
+    let mut making = JoinSet::new();
+    let (mut asked, mut failed) = (0, 0);
+    while matches!(answer, Err(Error::AuthSrpWithMessage(IDENTITY_REFUSED, _))) {
+        while making.len() < MADE_AT_ONCE && to_make > 0 {
+            making.spawn(make());
+            to_make -= 1;
+        }
+        match making.join_next().await {
+            Some(Ok(Ok(new))) => {
+                failed = 0;
+                asked += 1;
+                log::warn!("Apple refused this computer's identity; trying a new one ({asked} of {limit})");
+                adopt(new).await;
+                answer = ask().await;
             }
-            answer => return answer,
+            Some(Ok(Err(e))) => {
+                failed += 1;
+                log::warn!("A new identity could not be made: {e:?}");
+                if failed == MADE_AT_ONCE {
+                    return Err(e);
+                }
+            }
+            Some(Err(_)) => {}
+            None => break,
         }
     }
+    answer
 }
 
 /// Marten, as isideload: a mistyped two-factor code asks for the code again, up to three times, instead of ending the sign-in.
@@ -405,11 +434,14 @@ fn retry_wrong_code(result: Result<LoginState, Error>, wrong_codes: &mut u32, ag
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    /// Runs the first step against `answers`, one Apple code a try (0 is accepted). Returns the tries made, the identities made
-    /// and what came of it.
-    async fn tried(limit: u32, answers: &[i64]) -> (usize, usize, Result<(), Error>) {
-        let (tries, made) = (Cell::new(0), Cell::new(0));
+    /// Runs the first step against `answers`, one Apple code a try (0 is accepted), with `makes` saying whether each new identity
+    /// can be made (all can after its end). Returns the tries, the most identities being made at once and what came of it.
+    async fn tried(limit: usize, answers: &[i64], makes: &[bool]) -> (usize, usize, Result<(), Error>) {
+        let (tries, started) = (Cell::new(0), Cell::new(0));
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let result = with_accepted_identity(
             limit,
             async || {
@@ -417,30 +449,46 @@ mod tests {
                 tries.set(tries.get() + 1);
                 if code == 0 { Ok(()) } else { Err(Error::AuthSrpWithMessage(code, String::new())) }
             },
-            async || {
-                made.set(made.get() + 1);
-                Ok(())
+            || {
+                let can = makes.get(started.get()).copied().unwrap_or(true);
+                started.set(started.get() + 1);
+                let (now, most) = (now.clone(), most.clone());
+                async move {
+                    most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::task::yield_now().await;
+                    now.fetch_sub(1, SeqCst);
+                    if can { Ok(()) } else { Err(Error::Parse) }
+                }
             },
+            async |()| (),
         )
         .await;
-        (tries.get(), made.get(), result)
+        (tries.get(), most.load(SeqCst), result)
     }
 
     #[tokio::test]
-    async fn a_refused_identity_is_replaced_at_most_six_times() {
-        assert!(matches!(tried(NEW_IDENTITIES, &[0]).await, (1, 0, Ok(()))), "an accepted identity is left alone");
-        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, 0]).await, (2, 1, Ok(()))));
-        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -29004, -29004, -29004, -29004, -29004, 0]).await, (7, 6, Ok(()))));
-        assert!(matches!(tried(0, &[-29004, 0]).await, (1, 0, Err(_))), "none once a two-factor code was taken");
-        assert!(matches!(tried(NEW_IDENTITIES, &[-29004; 9]).await, (7, 6, Err(Error::AuthSrpWithMessage(-29004, _)))));
+    async fn a_refused_identity_is_replaced_until_one_is_taken_or_the_limit() {
+        assert!(matches!(tried(NEW_IDENTITIES, &[0], &[]).await, (1, 0, Ok(()))), "an accepted identity is left alone");
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, 0], &[]).await, (2, MADE_AT_ONCE, Ok(()))));
+        let mut last_taken = [-29004; NEW_IDENTITIES + 1];
+        last_taken[NEW_IDENTITIES] = 0;
+        assert!(matches!(tried(NEW_IDENTITIES, &last_taken, &[]).await, (61, MADE_AT_ONCE, Ok(()))));
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004; 99], &[]).await, (61, _, Err(Error::AuthSrpWithMessage(-29004, _)))));
+        assert!(matches!(tried(0, &[-29004, 0], &[]).await, (1, 0, Err(_))), "none once a two-factor code was taken");
     }
 
     #[tokio::test]
     async fn another_refusal_makes_no_new_identity() {
-        for code in [-22406, -20209, -80045, -22410] {
-            assert!(matches!(tried(NEW_IDENTITIES, &[code, 0]).await, (1, 0, Err(_))), "{code}");
+        for code in [-22406, -20209, -80045, -22410, -20970] {
+            assert!(matches!(tried(NEW_IDENTITIES, &[code, 0], &[]).await, (1, 0, Err(_))), "{code}");
         }
-        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -22406, 0]).await, (2, 1, Err(Error::AuthSrpWithMessage(-22406, _)))));
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, -22406, 0], &[]).await, (2, _, Err(Error::AuthSrpWithMessage(-22406, _)))));
+    }
+
+    #[tokio::test]
+    async fn an_identity_that_cannot_be_made_is_passed_over_until_none_can() {
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, 0], &[false, false, false]).await, (2, _, Ok(()))));
+        assert!(matches!(tried(NEW_IDENTITIES, &[-29004, 0], &[false; 60]).await, (1, _, Err(Error::Parse))), "the server is down");
     }
 
     #[test]

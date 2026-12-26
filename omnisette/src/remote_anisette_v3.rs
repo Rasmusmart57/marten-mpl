@@ -333,24 +333,14 @@ impl AnisetteClient {
         let text = resp.text().await?;
 
         let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-        let urls = protocol_val
-            .as_dictionary()
-            .unwrap()
-            .get("urls")
-            .unwrap()
-            .as_dictionary()
-            .unwrap();
-
-        let start_provisioning_url = urls
-            .get("midStartProvisioning")
-            .unwrap()
-            .as_string()
-            .unwrap();
-        let end_provisioning_url = urls
-            .get("midFinishProvisioning")
-            .unwrap()
-            .as_string()
-            .unwrap();
+        // Marten: an answer without the addresses is an error, as in `apple_answer`.
+        let urls = protocol_val.as_dictionary().and_then(|d| d.get("urls")).and_then(|u| u.as_dictionary());
+        let address = |name: &str| {
+            let found = urls.and_then(|u| u.get(name)).and_then(|a| a.as_string());
+            found.ok_or_else(|| anyhow::anyhow!("Apple's lookup has no {name}"))
+        };
+        let start_provisioning_url = address("midStartProvisioning")?;
+        let end_provisioning_url = address("midFinishProvisioning")?;
         debug!(
             "Got provisioning urls: {} and {}",
             start_provisioning_url, end_provisioning_url
